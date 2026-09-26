@@ -4,3 +4,5 @@ __pycache__/
 scratchpad/
 .DS_Store
 DESIGN.md
+scratch/
+.claude/

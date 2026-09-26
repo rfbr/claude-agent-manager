@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TamaClaudchi — developer guide</title>
+<style>
+  :root { color-scheme: light dark;
+    --ink: #2f2a33; --dim: #6d6675; --line: #e3dde8; --bg: #fbf9fc; --box: #fff;
+    --accent: #b3572f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #e9e6ec; --dim: #a09aa8; --line: #322e37; --bg: #191720; --box: #211f28;
+            --accent: #f0a17a; } }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 46rem; padding: 2.5rem 1.25rem 5rem;
+    background: var(--bg); color: var(--ink);
+    font: 15px/1.65 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 1.6rem; margin: 0 0 .2rem; }
+  h2 { font-size: 1.05rem; margin: 2.4rem 0 .6rem; padding-bottom: .3rem;
+    border-bottom: 1px solid var(--line); }
+  h3 { font-size: .95rem; margin: 1.5rem 0 .4rem; }
+  p, li { color: var(--ink); }
+  .lede { color: var(--dim); margin: 0 0 1.5rem; }
+  code, pre { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
+  code { background: var(--box); border: 1px solid var(--line);
+    border-radius: 4px; padding: .05em .35em; }
+  pre { background: var(--box); border: 1px solid var(--line); border-radius: 8px;
+    padding: .8rem 1rem; overflow-x: auto; }
+  pre code { background: none; border: 0; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .6rem 0; font-size: 14px; }
+  th, td { text-align: left; padding: .38rem .6rem; border-bottom: 1px solid var(--line);
+    vertical-align: top; }
+  th { color: var(--dim); font-weight: 600; }
+  td:first-child { white-space: nowrap; }
+  ul { padding-left: 1.2rem; }
+  .warn { border-left: 3px solid var(--accent); padding: .5rem .9rem; margin: .8rem 0;
+    background: var(--box); border-radius: 0 6px 6px 0; }
+  .warn strong { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<h1>TamaClaudchi</h1>
+<p class="lede">A dashboard for watching several Claude Code agents at once. One Python
+file, plain HTML/CSS/JS, stdlib only, no build step, no dependencies, no external assets.
+This is the developer guide; see the README to run it.</p>
+
+<h2>Shape</h2>
+<pre><code>server.py       aggregation + HTTP (stdlib http.server)
+web/index.html  the page
+web/app.js      all rendering and interaction
+web/style.css   one token set, light + dark
+hooks/          optional Claude Code hook script</code></pre>
+<p>The frontend polls <code>/api/state</code> every 600&nbsp;ms; the server caches a built
+board for 250&nbsp;ms. Those two numbers <em>are</em> the lag between an agent changing
+state and the card saying so, so keep the cache below the poll.</p>
+
+<h2>Where the data comes from</h2>
+<table>
+  <tr><th>source</th><th>gives</th></tr>
+  <tr><td><code>~/.claude/sessions/&lt;pid&gt;.json</code></td><td>registry: pid, sessionId, cwd, status</td></tr>
+  <tr><td><code>tmux list-panes</code> + <code>ps</code></td><td>which pane each agent pid lives in</td></tr>
+  <tr><td><code>~/.claude/projects/&lt;slug&gt;/&lt;sid&gt;.jsonl</code></td><td>transcript: chat, model, tokens, title, MCP tools</td></tr>
+  <tr><td><code>…/&lt;sid&gt;/subagents/agent-&lt;id&gt;.jsonl</code></td><td>a Task sub-agent's own transcript</td></tr>
+  <tr><td><code>~/.claude/tasks/&lt;sid&gt;/*.json</code></td><td>task list and dependency edges</td></tr>
+  <tr><td><code>~/.claude/agent-events/&lt;sid&gt;.jsonl</code></td><td>hook events (optional)</td></tr>
+  <tr><td><code>~/.claude.json</code></td><td>MCP servers configured per directory</td></tr>
+  <tr><td><code>tmux capture-pane</code></td><td><strong>live truth</strong>: spinner, permission mode, dialogs, sub-agent roster</td></tr>
+</table>
+<p>Written state, all user-owned and written atomically:
+<code>agent-manager-names.json</code> (renames),
+<code>agent-manager-artifacts.json</code> (pinned files),
+<code>agent-manager-spawns.json</code> (who launched whom),
+<code>agent-manager-marks.json</code> (tags and stars).</p>
+
+<h2>Endpoints</h2>
+<p>All gated on the token — no exceptions.</p>
+<table>
+  <tr><th>GET</th><th></th></tr>
+  <tr><td><code>/api/state</code></td><td>the board; polled</td></tr>
+  <tr><td><code>/api/chat</code></td><td>one conversation, live or past</td></tr>
+  <tr><td><code>/api/history</code></td><td>past sessions; own 30&nbsp;s TTL, never in the poll</td></tr>
+  <tr><td><code>/api/artifacts</code>, <code>/api/browse</code></td><td>pinned files; path completion
+      (<code>dirs=1</code> folders only, <code>base=</code> resolves a relative prefix against the
+      agent's folder). Listing only — it returns names, never contents.</td></tr>
+  <tr><td><code>/api/tree</code></td><td>one directory of the agent's own working folder
+      (<code>sub=</code>, relative). Names only, never contents; refuses anything more than
+      <code>TREE_MAX_DEPTH</code> below the cwd, and resolves through symlinks before
+      checking, so a link out is refused too.</td></tr>
+  <tr><td><code>/api/sessions</code>, <code>/api/debug</code></td><td>resumable sessions; why a session isn't on the board</td></tr>
+  <tr><th>POST</th><th></th></tr>
+  <tr><td><code>/api/send</code>, <code>/api/key</code></td><td>type into a pane; press one allowed key</td></tr>
+  <tr><td><code>/api/model</code>, <code>/api/mode</code></td><td>switch model; cycle permission mode</td></tr>
+  <tr><td><code>/api/spawn</code>, <code>/api/kill</code>, <code>/api/rename</code></td><td>lifecycle</td></tr>
+  <tr><td><code>/api/artifact-pin</code></td><td>watch a file or folder</td></tr>
+  <tr><td><code>/api/mark</code></td><td>a pet's tag (at most one) and star</td></tr>
+</table>
+
+<h2>Security model</h2>
+<p>One shared token gates every <code>/api/*</code> request. That single mechanism defeats
+CSRF, DNS-rebinding and shared-host snooping, chosen over layering Origin checks + CORS +
+content-type sniffing. It rides in the URL <em>fragment</em> (never sent on the wire) and
+comes back as <code>X-Auth-Token</code>.</p>
+<div class="warn">
+<strong>Non-negotiable when changing this code.</strong>
+<ul>
+  <li>Anything reaching tmux takes an <strong>allowlist</strong>, never free text:
+      <code>ALLOWED_KEYS</code>, <code>CYCLE_MODES</code>, <code>_MODEL_ID_RE</code>, the
+      <code>--resume</code> pattern, artifact extensions. Validate before the pane lookup.</li>
+  <li><code>read_artifact</code> and <code>/api/chat</code> resolve paths only from a list the
+      session itself produced — a whitelist by construction, not a prefix check.</li>
+  <li>Every subprocess call is list-form. No <code>shell=True</code>, no <code>eval</code>, ever.</li>
+  <li>Static files come only from <code>WEB_DIR + os.sep</code> (the trailing separator matters).</li>
+  <li>No outbound network calls, no external assets. Keep it airgap-clean.</li>
+  <li>MCP config is never echoed: <code>env</code>, <code>args</code> and URLs carry API keys,
+      so only a server's name and status are returned.</li>
+</ul>
+</div>
+<p><strong>Standing battery, before every push:</strong> unauthenticated request to every
+endpoint → 401; path traversal raw and URL-encoded → 404; injection into
+model / mode / key / resume / target → 400; malformed, oversized and non-object bodies → 400.</p>
+
+<h2>Testing</h2>
+<pre><code>python3 scratch/server-test.py   # pure functions, no tmux, no network
+node    scratch/render-test.js   # app.js in a vm with a DOM stub</code></pre>
+<p>Both are plain scripts with no framework. The render harness runs <code>app.js</code> in a
+<code>vm</code> context; note that top-level <code>const</code>/<code>let</code> are <em>not</em>
+on the vm global, so assign them by running code inside the same context.</p>
+<div class="warn">
+<strong>There is no headless browser here.</strong> Verify sprites by dumping them as ASCII
+grids and colours by computing contrast ratios — both are done throughout the tests. Never
+claim a visual change works without looking at something.
+</div>
+
+<h2>The mascot</h2>
+<p>Every axis encodes something real. Sprites are pixel maps in <code>app.js</code> on an
+18&times;16 grid.</p>
+<table>
+  <tr><td>body colour</td><td>git repo (or the folder, outside a repo) — worktrees of one repo share it</td></tr>
+  <tr><td>hat</td><td>the model: wizard&nbsp;/&nbsp;crown&nbsp;/&nbsp;poet&nbsp;/&nbsp;kitsune&nbsp;=&nbsp;Fable&nbsp;/&nbsp;Opus&nbsp;/&nbsp;Sonnet&nbsp;/&nbsp;Haiku</td></tr>
+  <tr><td>held item</td><td>git branch; <code>main</code> always gets the sword</td></tr>
+  <tr><td>egg</td><td>no reply yet, so the model is unknown</td></tr>
+</table>
+<p>Hats occupy rows 0–3 (a few reach lower); every item is held at x15–18, so the axes cannot
+collide — two items used to be drawn off-hand at x0–2, which is where the kitsune mask sits.
+Eyes are drawn <em>before</em> hats so a hat can cover them. Items get an automatic rim
+(<code>haloOf</code>) in the pet's <em>own</em> outline colour: it keeps a pale item readable
+on a pale card, and a hard black rim there was the only such edge on the sprite. Items are
+drawn in the lower-case pastel roles of <code>CLR</code>, hats in the saturated upper-case
+ones. The viewBox is inset by one cell on each side so those rims are not clipped.
+Colours and items are <em>assigned</em>, not hashed: the hash picks a preferred slot and
+collisions probe forward, because 8 keys in 8 slots collide 99.8% of the time.</p>
+
+<h2>Hard-won knowledge</h2>
+<ul>
+  <li><strong>User turns are not always strings.</strong> Some are
+      <code>[{"type":"text"}]</code> lists. Both parsers handle that; tool results stay excluded.</li>
+  <li><strong>Dialogs must be read from the pane</strong>, not from hooks. Detection accepts a
+      <code>❯</code> cursor, an "Esc to cancel" line, or a yes-ish option — requiring "yes"
+      made every AskUserQuestion menu invisible.</li>
+  <li><strong>A digit does not mean the same thing in every dialog.</strong> A permission
+      prompt takes it as the answer; an AskUserQuestion menu may only move its selection
+      cursor, so answering one did nothing until <code>send_key</code> followed up with Enter.
+      Two menus with identical footer hints behave differently, so <code>needs_confirm</code>
+      watches what the pane <em>did</em> — same question still up, cursor parked on that
+      option — rather than trying to classify the dialog.</li>
+  <li><strong>Option rows carry the preview panel.</strong> A menu with previews draws the box
+      to the right of each option on the same line, so labels have to be cut at the
+      box-drawing block.</li>
+  <li><strong>The mode footer is not the last line.</strong> Trailing rows ("/clear to save
+      488k tokens", the sub-agent roster) sit below it, so scan the last few lines upward.</li>
+  <li><strong>The composer is not the last line either</strong> — it is the bottom-most
+      <code>❯</code> line. Past user turns use the same marker.</li>
+  <li><strong>The context window cannot be read off the model name.</strong> Two sessions both
+      reporting <code>claude-opus-5</code> were observed with peak prompts of 170k and 822k, and
+      nothing on the machine declares which window either is on — not the transcript (no beta
+      field), not <code>~/.claude/sessions/&lt;pid&gt;.json</code>, not <code>~/.claude.json</code>.
+      The only evidence is behavioural, so <code>_ctx_peak</code> tracks the largest prompt each
+      session has been seen holding: a prompt past 200k could not have fit a 200k window. It must
+      be the <em>peak</em>, not the current size — inferring from the current one would halve the
+      window right after a compaction and make the percentage jump upward. Percentages are
+      therefore not comparable between sessions, and anything showing one must show its
+      denominator.</li>
+  <li><strong>Transcript mtime is not activity.</strong> Claude Code rewrites untimestamped
+      bookkeeping records; sort on the newest <em>timestamped</em> record instead.</li>
+  <li><strong>A long tool-calling stretch contains no message text at all.</strong> Think, call
+      a tool, read the result, repeat — the assistant records hold only
+      <code>thinking</code> and <code>tool_use</code> blocks, and the user records only
+      <code>tool_result</code>. On a busy agent that fills the whole 256&nbsp;KB tail window (42
+      assistant records, 25 tool calls, <em>zero</em> text blocks, measured), so
+      <code>last_assistant</code> and <code>last_prompt</code> both come back empty and the
+      Exchange tab hides itself on a live conversation. The bookkeeping
+      <code>last-prompt</code> record is the fallback for exactly this — but it stores the
+      prompt under <code>lastPrompt</code>, and the code read <code>prompt</code>/<code>text</code>,
+      so it never once fired. <strong>A key you guessed and never verified is a fallback that
+      does not exist</strong>; the <code>ai-title</code> branch beside it got this right.</li>
+  <li><strong>A Task sub-agent <em>does</em> keep a transcript</strong>, at
+      <code>&lt;project&gt;/&lt;parent sid&gt;/subagents/agent-&lt;id&gt;.jsonl</code> — the parent's
+      id is in the path. It has no pid and no pane (it runs inside the parent), so it can never
+      be driven, but its conversation is readable, so it is a row in the parent's popup — not a
+      card on the shelf, which is reserved for sessions you can actually act on. Its
+      opening prompt is often wrapped in a <code>&lt;…&gt;</code> preamble of standing
+      instructions; strip that or every fork looks identical. <code>/api/chat</code> resolves a
+      sub-agent by the path on the row the server produced, never by building one from the id.</li>
+  <li><strong>A session's model is only ever recorded on an assistant message</strong>, so
+      switching it is invisible — pill, hat and colour all keep the old one — until the session
+      next replies, which for an idle pet is never. But <code>/model &lt;id&gt;</code> is written
+      to the transcript as a <code>local_command</code> the moment it runs, so a switch newer
+      than the last reply can be read straight off the file
+      (<code>model_command_arg</code>) and shown as <em>pending</em>. It needs no server-side
+      state and clears itself: once the session speaks, the reply is the fact and wins —
+      including when the switch was declined at the CLI's own confirm dialog. Any
+      <code>/model</code> counts, so typing it in the pane moves the pet too. Stop at the
+      newest one even when it names nothing (a bare <code>/model</code> opens the CLI's picker),
+      or an older switch gets dug up and reported as if it were still coming.</li>
+  <li><strong>A turn that never happened is still written as an assistant record.</strong>
+      Hit a usage limit — or an expired login, or a 529 — and Claude Code appends a message
+      whose model is the literal <code>&lt;synthetic&gt;</code> and whose usage block is present
+      but all zeros. Read as the session's latest reply, that made the model unknown and the
+      token count nought: the pet lost its hat and its pill read <em>egg</em>, on a session that
+      had a perfectly good model. Skip these when establishing the model, the context size and
+      whether the session has replied — a refused turn settles nothing, including a pending
+      <code>/model</code>. The ordinary ones (<code>No response requested.</code>) are far more
+      common than the limits, so a synthetic record is not on its own a sign of trouble; only
+      the text tells you. When it <em>is</em> a limit, the pet greys out and the card says when
+      it resets — the pet only, never the card: nothing is wrong with the session, it just has
+      to wait.</li>
+  <li><strong>A sub-agent is not necessarily on its parent's model.</strong> An agent
+      definition can name its own, so inheriting the parent's put the wrong hat on every
+      cheap helper. It is read from the sub-agent's own transcript instead, and a fork that
+      has not answered yet stays an egg rather than borrowing one.</li>
+  <li><strong>A Task sub-agent's <code>tool_use</code> is only written once it finishes.</strong>
+      Live ones come from the pane's agent roster (<code>●&nbsp;main</code> /
+      <code>◯&nbsp;type</code>).</li>
+  <li><strong>tmux starting is not Claude starting.</strong> If a <code>--resume</code> can't be
+      honoured, Claude Code prints <em>"No conversation found with session ID"</em> and exits at
+      once, leaving a new tmux session at a shell prompt and nothing on the board — while the
+      spawn reported success. <code>spawn_session</code> now waits for the UI to come up or for
+      that message, and tears the empty session down. Match the message <em>exactly</em>: a
+      looser rule ("command not found") also matched the noise a login profile prints into
+      every new pane, and would have killed good sessions.</li>
+  <li><strong>Resuming a conversation that is already open starts a second process on the same
+      session id and transcript.</strong> Both appear on the board under one id, they interleave
+      their writes, and a kill that finds an agent by id alone can hit the wrong one. Resume is
+      refused for a live session, and kill takes a pid to disambiguate.</li>
+  <li><strong><code>claude --resume</code> keeps the same session id and the same
+      transcript.</strong> A resurrected agent <em>is</em> the session its headstone was cut
+      for, so "live" and "past" can name the same id. <code>/api/history</code> re-checks its
+      cached rows against the live board, and the cemetery re-checks again on every render —
+      the cache alone left a running agent with a grave for up to 90 seconds.</li>
+  <li><strong>A session's id can change while you are looking at it.</strong> A process with no
+      registry entry yet is shown under a <code>new-&lt;pid&gt;</code> placeholder, and a
+      resumed session spends about half a second there because its transcript is <em>older</em>
+      than its process. The pid is the stable identity: it pins the id server-side so it cannot
+      flap back, and the open card follows the pid rather than closing itself.</li>
+  <li><strong>A click's target is the nearest common ancestor of press and release.</strong>
+      Selecting text in the conversation and releasing outside the window therefore reports the
+      modal backdrop, and closed the card mid-selection. Close on a backdrop click only when the
+      press <em>began</em> on the backdrop.</li>
+  <li><strong>Walk up the process tree, not down.</strong> Mapping panes to agents by expanding
+      every pane's descendants needs the whole process table, and
+      <code>ps -eo pid=,ppid=</code> was 50 ms of a 67 ms board build on a machine with 2,500
+      processes — a 2,500-entry tree to answer a question about a dozen. Enumerate the Claude
+      processes and walk up to their pane instead. Check the uid before reading
+      <code>comm</code>: one stat against an open-read-close, and on a shared login box only 5%
+      of processes were ours. Together: 67 ms → 22 ms and one fewer subprocess.</li>
+  <li><strong>One conversation can be held by several processes.</strong>
+      <code>claude --resume &lt;id&gt;</code> run again in another pane gives two live agents on
+      one transcript, and each got its own card. Two rules fix it: take the session id from the
+      process's own <code>--resume</code> argument (<code>resumed_sid</code>) rather than
+      guessing it from the newest transcript in the cwd — that guess picks a <em>stranger's</em>
+      conversation whenever several sessions share a directory — and then
+      <code>merge_duplicates</code> folds equal ids into one card that lists the other panes.
+      A <em>stated</em> id that collides is a real duplicate and is kept; a <em>guessed</em> one
+      that collides is just a bad guess and is dropped. The command line is read only for that
+      id and never appears in any response.</li>
+  <li><strong>tmux daemonises</strong>, so a spawned session's process parent is the tmux
+      server. Lineage must be recorded while both sessions are alive — the link comes from the
+      parent's transcript (<code>_NEW_SESSION_RE</code>), matched by tmux <em>session name</em>,
+      so reusing one name for several agents in turn only ever links whichever was alive at the
+      time. Only a real agent is a parent: sessions started from the dashboard were once
+      attributed to "dashboard", which is not one, and which — being keyed by session name —
+      stuck to whatever unrelated agent later took the name. In the cemetery a headstone can only share a plot with a
+      launcher that is also dead; otherwise it just names the launcher on the card.</li>
+  <li><strong>A transcript record can be larger than any fixed head window</strong> (one starts
+      with a 205&nbsp;KB line). Read by lines, not bytes.</li>
+  <li><strong><code>/proc/&lt;pid&gt;</code> mtime is not process start time.</strong> Use field 22
+      of <code>/proc/&lt;pid&gt;/stat</code> plus uptime.</li>
+  <li><strong><code>&gt;&gt;</code> is a signed shift in JS.</strong> Hashes past 2³¹ go negative
+      and index arrays with <code>-3</code>. Use <code>&gt;&gt;&gt;</code>.</li>
+  <li><strong>FNV-1a's lowest bit is only the parity of the input characters.</strong> Its
+      multiplier is odd, so <code>lowbit(h·prime) = lowbit(h)</code>: deriving one bit per cell
+      with <code>hash(seed + x + y) &amp; 1</code> made the user identicon the same checkerboard
+      for every name. Seed a xorshift and take whole words from it. Identicons also need a
+      <em>fixed</em> cell count — rolling each cell independently leaves some names with three
+      lit pixels, which reads as scattered dots.</li>
+  <li><strong><code>input[type=number].selectionStart</code> is null</strong>, so restoring a
+      caret sends it to 0 and reverses typing. Do not rebuild a focused control at all.</li>
+  <li><strong>Same-specificity CSS is decided by file order.</strong> <code>.mascot</code>
+      silently overrode <code>.legend-pet</code> for weeks. Use <code>.mascot.legend-pet</code>.</li>
+  <li><strong>Agents on another host are invisible to <code>/proc</code> and tmux.</strong> A
+      session inside <code>srun</code> shares <code>~/.claude</code> only; it is surfaced
+      read-only, in a shelf row of its own — nothing on its card can be acted on from here, and
+      that difference disappears when it sits among agents you can drive. Except when it needs
+      you: an off-host session that wants approval stays in its attention row, the same rule
+      that pulls an urgent pet out of a tag cluster.</li>
+  <li><strong>There is no liveness signal for an off-host session</strong>, and the registry
+      file is not one — Claude Code rewrites it on a status <em>change</em>, so a live session's
+      entry is routinely hours old (36&nbsp;h and 5&nbsp;days, measured). That leaves the
+      transcript's mtime, which is a measure of <em>work</em>, not of life. Dropping a session
+      the moment it went quiet therefore deleted it exactly when it stopped to wait for you.
+      Silence now marks rather than removes: the pet greys, the card says
+      <em>last seen 52m ago</em>, and only after <code>REMOTE_KEEP_SECONDS</code> is it
+      dropped. <strong>Never let a gap in evidence render as a confident claim</strong> — the
+      card says how long it has been quiet and lets you judge, because "it wrote nothing" and
+      "it ended" are not the same fact.</li>
+  <li><strong>A conversation on Anthropic's infrastructure leaves no trace here.</strong>
+      A session opened in the Claude app writes nothing to <code>~/.claude</code> — no registry
+      entry, no transcript — so this dashboard, which reads only local files, tmux and
+      <code>/proc</code>, cannot see it at all. Seeing it would mean calling the API, which ends
+      the offline guarantee. What <em>is</em> visible is the link: running
+      <code>/remote-control</code> in a local session puts a <code>bridgeSessionId</code> on its
+      registry entry, so the board can mark which pets are also reachable from the app. Publish
+      the fact, never the id — it names a conversation on Anthropic's side and nothing on the
+      page needs it, the same rule the MCP list follows. The pip claims only that the link
+      exists: whether anyone is driving it from over there is not knowable from this box.</li>
+  <li><strong>A pid does not say which machine a session is on.</strong> Every entry reaching
+      <code>discover_remote_regs</code> already has a pid that is dead <em>here</em> — the live
+      ones were claimed earlier — so "the pid is gone" was being read as "it runs elsewhere",
+      and every local agent that crashed or was killed got filed under <em>on another
+      machine</em> for hours. The registry answers it directly: <code>pidDomain</code> carries
+      the machine-id of the host the process runs on, so compare that with
+      <code>/etc/machine-id</code>. Same id and no process means the session ended here and the
+      cemetery has it; a different id means it is genuinely off-host. Entries without a
+      <code>pidDomain</code> (older Claude Code) fall back to the pid, and then only a local
+      <em>claude</em> holding it counts — a bare <code>/proc</code> check hands the number to
+      whatever unrelated process owns it. The machine-id is used for the comparison only; like
+      the messaging socket path it never appears in a response.</li>
+  <li><strong>Compaction shows no elapsed timer for its first ~15 seconds</strong> — just
+      <code>✶ Compacting conversation…</code>. Keying the spinner off the timer therefore
+      reported nothing for most of a compaction pass. The animated glyph at the line start is
+      present from second zero, and the trailing <code>…</code> is what separates a live
+      spinner from a finished <code>✻ Crunched for 5s</code>.</li>
+  <li><strong><code>/model</code> opens its own "Switch model?" dialog</strong>, so the model
+      has not changed when <code>set_model</code> returns. It is surfaced on the card rather
+      than auto-confirmed: the dialog warns that the conversation is cached per model and the
+      whole history gets re-read.</li>
+  <li><strong>A working agent often has no spinner.</strong> Claude Code drops the spinner line
+      the moment prose starts streaming, leaving only "esc to interrupt" in the footer — and
+      nothing reaches the transcript until the turn ends. Compaction is the mirror case: its
+      spinner reads <code>Compacting conversation… (18s)</code> with a <code>▰▱ 19%</code> bar,
+      so the phrase regex must allow several words.</li>
+  <li><strong>A click needs mousedown and mouseup on the same element.</strong> Any
+      <code>innerHTML</code> rebuild landing between the two throws the click away, which is
+      what made buttons need pressing twice. Nothing re-renders while a pointer is held, and
+      transient UI state (an armed Kill button) lives in JS, never on the element.</li>
+</ul>
+
+<h2>Rendering rules</h2>
+<p>The poll rebuilds the board constantly, and replacing <code>innerHTML</code> destroys every
+piece of DOM state inside it — scroll positions, open <code>&lt;details&gt;</code>, text
+selection, the caret. So:</p>
+<ul>
+  <li>compare the markup first and <strong>skip the write entirely</strong> when nothing changed
+      (<code>lastBodyHtml</code>), and compare it <em>per element</em> for anything repeated —
+      one string for a whole list is always different, so the guard never fires
+      (<code>lastGridParts</code>);</li>
+  <li>never rebuild a container while it holds the focus or a live selection;</li>
+  <li>update results in place rather than re-rendering controls the user is typing into;</li>
+  <li>keep exactly one scroll container per view — a scrollable box nested in a scrollable
+      panel traps the wheel and loses its position;</li>
+  <li>hold transient UI state (an armed Kill button) in JS, never on the element, or the next
+      rebuild wipes it;</li>
+  <li>cache a completion request by the <em>directory</em> it lists, not by the whole string —
+      the browser filters within one directory itself, so typing a 49-character path costs 9
+      requests instead of 49, and a long filename costs none;</li>
+  <li><strong>never repeat a sprite per row.</strong> A pet is ~200 <code>&lt;rect&gt;</code>s —
+      fine once on a card, ruinous beside every message. A 150-message Exchange reached 7,773
+      rects and 625 KB of markup that the browser re-parsed on every render. Define it once as
+      a <code>&lt;symbol&gt;</code> and <code>&lt;use&gt;</code> it: 249 rects, 170 KB;</li>
+  <li><strong>gate a refetch on something that actually changes.</strong> The open conversation
+      was re-fetched every poll; a busy agent's transcript always differs, so that was ~24 ms
+      of server work re-reading a 4 MB tail plus ~60 KB on the wire, 100 times a minute, to
+      render identical messages. <code>last_activity</code> is already on the board and only
+      moves when a message lands, so it decides (<code>chatIsStale</code>);</li>
+  <li>position a popup from its <em>trigger's</em> rect (<code>placeMenu</code>: fixed, in
+      <code>&lt;body&gt;</code>, flipped up when there is no room below, clamped to the
+      viewport) — offsets relative to whatever container it lands in are tuned for one call
+      site and silently wrong at the next.</li>
+</ul>
+
+<h2>Tags and stars</h2>
+<p>A pet carries at most <strong>one</strong> tag — that is what makes a tag a group rather
+than a filter. When two or more pets share a tag <em>and</em> at least one is starred, they are
+drawn as a cluster (<code>tagClusters</code>): the starred pets full size, the rest as small
+cards beside them, the same shape as a cemetery family plot. A pet alone in its tag, or in a
+tag nobody has starred, stays an ordinary card.</p>
+<p>One exception, and it is deliberate: <strong>a satellite that needs approval or is waiting on
+you is pulled back out to full size in its own group.</strong> The board exists to surface what
+needs answering, so nothing that does may be shrunk into the margin of someone else's cluster.
+A cluster sorts into the state group of its most urgent starred member for the same reason.</p>
+<p>Tags and stars live in <code>~/.claude/agent-manager-marks.json</code>
+(<code>{sid: {tag, star}}</code>, bounded, written atomically) and are set through
+<code>POST /api/mark</code>. The tag is free text and is only ever a JSON <em>value</em> —
+nothing builds a path from it — so it is escaped at every render rather than restricted.</p>
+
+<h2>Motion</h2>
+<p>The board is meant to be calm, and everything twitchy has been a bug report:</p>
+<ul>
+  <li><strong>No <code>steps()</code> anywhere.</strong> A two-frame timeline is a hard jump with
+      nothing in between — a bump by construction. The pets do not move at all; state is carried
+      by the mood pill, the badge, the border and the context gauge.</li>
+  <li><strong>Pausing an animation on hover is worse than the animation.</strong> It snaps the
+      element from wherever the timeline had it back to zero, the instant the cursor arrives.</li>
+  <li><strong>The worst motion bug had nothing to do with CSS.</strong> The shelf was written as
+      one <code>grid.innerHTML = everything</code>, guarded by comparing the whole string —
+      which, measured against a live board, differs on <em>100% of polls</em> (one card's "5s
+      ago" ticking over is enough). So every card element was destroyed and recreated 1.7 times
+      a second. A card under the cursor was reborn with <code>transform: none</code>, matched
+      <code>:hover</code> immediately, and slid 0 → -2px <em>again</em>, forever. It looked
+      exactly like a broken keyframe, and no amount of editing keyframes touched it.
+      <code>paintGrid</code> now writes one slot at a time, skips anything under the pointer,
+      and defers a reshuffle while a card is hovered. <strong>Measure DOM writes before
+      theorising about animation.</strong></li>
+  <li><strong>The same trap caught the popup, from the other direction.</strong>
+      <code>renderModal</code> guards its rebuild the same way, and there the guard worked — until
+      the walking pet started writing its stroll offset into the markup as an inline
+      <code>animation-delay</code> built from <code>Date.now()</code>. That is <em>two
+      characters out of 168,000</em>, and it differed on every call, so a busy agent's open
+      Exchange — about 2,700 elements and 900 sprite rects — was torn down and rebuilt every
+      600&nbsp;ms. It never read as flicker; it read as the tabs being slow to switch, because the
+      click landed while the main thread was mid-rebuild. The offset is now applied to the node
+      after rendering (<code>syncWalkers</code>), which keeps the walk continuous <em>and</em> the
+      markup stable. <strong>Anything derived from the clock belongs on the node, never in a
+      string you intend to compare.</strong></li>
+  <li><strong>Sliding an element on <code>:hover</code> can also flicker.</strong> The shift
+      moves it out from under a cursor near its trailing edge, hover drops, it slides back, and
+      it oscillates. The fix is a negative-<code>z-index</code> <code>::before</code> pad inset
+      past the shift, sized under half the grid gap so neighbours never overlap.</li>
+  <li>Only <code>pulse</code> (a smooth opacity breathe), the one-shot <code>fade-up</code>, and
+      the deliberate walking loader remain.</li>
+</ul>
+
+<h2>Working agreements</h2>
+<p>Minimalism, modularity, cleanliness, efficiency, safety. Prefer deleting to adding, keep
+data-driven tables over branching code, and run the dead-code sweep (unused JS/Python
+functions, unused CSS classes) plus the security battery before every push.</p>
+
+</body>
+</html>
